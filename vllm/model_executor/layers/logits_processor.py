@@ -139,6 +139,51 @@ def _maybe_sync_top1_all_gather(
         torch.cuda.current_stream(local_pair.device).synchronize()
 
 
+class CachedCompactTargetFallback:
+    """Retain dense local logits and support a packed eager TP2 fallback.
+
+    The compact guard operates on replicated global candidates and request
+    metadata. All ranks entering the reference branch must participate in the
+    same collective. Check the exact row mask on the CPU group before issuing
+    a variable-size GPU gather; disagreement restores the full dense fallback.
+    The ordinary zero-argument callback (including graph capture) is unchanged.
+    """
+
+    def __init__(
+        self,
+        local_logits: torch.Tensor,
+        gather: Callable[[torch.Tensor], torch.Tensor | None],
+    ) -> None:
+        self._local_logits = local_logits
+        self._gather = gather
+
+    def __call__(self) -> torch.Tensor | None:
+        return self._gather(self._local_logits)
+
+    def gather_reference_rows(
+        self, rows: torch.Tensor
+    ) -> tuple[torch.Tensor | None, bool, bool]:
+        """Return (logits, packed, force_full_reference). Rows are CPU int64."""
+        group = get_tp_group()
+        if group.world_size != 2:
+            return self(), False, True
+        # Use the already available host decision. The agreement is paid only
+        # on a reference round, never on the normal compact path. The existing
+        # replicated guard contract ensures all ranks enter this branch.
+        mask = torch.zeros(self._local_logits.shape[0], dtype=torch.int32, device="cpu")
+        mask.index_fill_(0, rows, 1)
+        peers = [torch.empty_like(mask) for _ in range(group.world_size)]
+        torch.distributed.all_gather(peers, mask, group=group.cpu_group)
+        if any(not torch.equal(peer, mask) for peer in peers):
+            return self(), False, True
+        if rows.numel() == self._local_logits.shape[0]:
+            return self(), False, False
+        subset = self._local_logits.index_select(
+            0, rows.to(device=self._local_logits.device, non_blocking=True)
+        )
+        return self._gather(subset), True, False
+
+
 # --8<-- [start:logits_processor]
 @PluggableLayer.register("logits_processor")
 class LogitsProcessor(PluggableLayer):
@@ -754,7 +799,12 @@ class LogitsProcessor(PluggableLayer):
             )
         fallback = None
         if local_logits is not None:
-            fallback = lambda: self._gather_cached_logits(local_logits)
+            if compact_target_probe and tp_size == 2:
+                fallback = CachedCompactTargetFallback(
+                    local_logits, self._gather_cached_logits
+                )
+            else:
+                fallback = lambda: self._gather_cached_logits(local_logits)
         elif retain_local_logits:
             fallback = lambda: self._apply_logits_transforms(
                 self._get_logits(hidden_states, lm_head, embedding_bias)

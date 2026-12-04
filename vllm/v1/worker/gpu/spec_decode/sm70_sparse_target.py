@@ -36,6 +36,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
     _compact_target_reference_flags,
     _compact_target_reference_rows,
     _compact_target_reference_rows_gpu,
+    _gather_reference_logits,
     _penalize_probe,
     _sample_reference_requests,
     _supports_sparse_sampling_contract,
@@ -1050,11 +1051,14 @@ def try_greedy_draft_sparse_rejection(
             np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
         )
     reference_logits = None
+    reference_logits_packed = False
     if reference_reqs.size:
         if fallback is None:
             return None
-        reference_logits = fallback()
-        if reference_reqs.size == idx.size or reference_logits is None:
+        reference_logits, reference_logits_packed, force_full = (
+            _gather_reference_logits(fallback, reference_reqs, input_batch)
+        )
+        if force_full or reference_reqs.size == idx.size or reference_logits is None:
             return ComputedTargetLogits(reference_logits)
     if not retain_ties:
         target_ids = target_ids[:, :batch_top_k]
@@ -1087,6 +1091,7 @@ def try_greedy_draft_sparse_rejection(
             input_batch,
             rejection_sampler,
             None,
+            packed_logits=reference_logits_packed,
         )
         sampled.index_copy_(0, reqs, dense_sampled)
         num_sampled.index_copy_(0, reqs, dense_num_sampled)

@@ -59,6 +59,47 @@ def test_cached_fallback_matches_full_logits(
     gather.assert_called_once()
 
 
+@pytest.mark.parametrize("agreement", [True, False])
+@pytest.mark.parametrize("all_rows", [True, False])
+@pytest.mark.parametrize("gather_rank", [True, False])
+def test_cached_compact_reference_rows_gather_only_agreed_subset(
+    monkeypatch, agreement, all_rows, gather_rank
+):
+    local = torch.arange(12 * 64, dtype=torch.float32).reshape(12, 64)
+    gather = Mock(side_effect=lambda logits: logits if gather_rank else None)
+    fallback = logits_module.CachedCompactTargetFallback(local, gather)
+    group = SimpleNamespace(world_size=2, cpu_group=object())
+    monkeypatch.setattr(logits_module, "get_tp_group", lambda: group)
+
+    def agree(peers, mask, *, group):
+        assert mask.device.type == "cpu"
+        peers[0].copy_(mask)
+        peers[1].copy_(mask)
+        if not agreement:
+            peers[1][0] = 1 - peers[1][0]
+
+    monkeypatch.setattr(torch.distributed, "all_gather", agree)
+    cu = np.array([0, 3, 8, 12], dtype=np.int32)
+    reference = np.arange(3) if all_rows else np.array([1])
+    batch = SimpleNamespace(cu_num_logits_np=cu)
+    result, packed, force_full = sparse_rejection._gather_reference_logits(
+        fallback, reference, batch
+    )
+    expected = local[3:8] if agreement and not all_rows else local
+    assert packed == (agreement and not all_rows)
+    assert force_full == (not agreement)
+    gather.assert_called_once()
+    assert torch.equal(gather.call_args.args[0], expected)
+    if gather_rank:
+        assert torch.equal(result, expected)
+    else:
+        assert result is None
+    # The original graph/full callback retains its signature and entire tensor.
+    gather.reset_mock()
+    fallback()
+    gather.assert_called_once_with(local)
+
+
 def test_fused_candidates_do_not_require_dense_logits(monkeypatch):
     ids = torch.arange(21).reshape(1, 21)
     values = torch.arange(21, dtype=torch.float32).reshape(1, 21)

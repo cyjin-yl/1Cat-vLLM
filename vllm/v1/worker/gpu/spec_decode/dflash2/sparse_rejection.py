@@ -319,12 +319,30 @@ def _compact_target_requires_reference(
     return bool(_compact_target_reference_rows(probe_logits, temperature, top_p).any())
 
 
+def _reference_row_indices(cu: np.ndarray, reference_reqs: np.ndarray) -> np.ndarray:
+    return np.concatenate([np.arange(cu[i], cu[i + 1]) for i in reference_reqs])
+
+
+def _gather_reference_logits(
+    fallback, reference_reqs: np.ndarray, input_batch: InputBatch
+) -> tuple[torch.Tensor | None, bool, bool]:
+    """Keep legacy callbacks; pack only an explicitly capable cached probe."""
+    from vllm.model_executor.layers.logits_processor import CachedCompactTargetFallback
+
+    if isinstance(fallback, CachedCompactTargetFallback):
+        rows = _reference_row_indices(input_batch.cu_num_logits_np, reference_reqs)
+        return fallback.gather_reference_rows(torch.from_numpy(rows.astype(np.int64)))
+    return fallback(), False, False
+
+
 def _sample_reference_requests(
     logits: torch.Tensor,
     reference_reqs: np.ndarray,
     input_batch: InputBatch,
     rejection_sampler: RejectionSampler,
-    draft_logits: torch.Tensor,
+    draft_logits: torch.Tensor | None,
+    *,
+    packed_logits: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run the unchanged dense contract for whole ambiguous requests.
 
@@ -333,7 +351,9 @@ def _sample_reference_requests(
     indices here: packing a subset must never renumber its random streams.
     """
     cu = input_batch.cu_num_logits_np
-    row_indices = np.concatenate([np.arange(cu[i], cu[i + 1]) for i in reference_reqs])
+    row_indices = _reference_row_indices(cu, reference_reqs)
+    if packed_logits and logits.shape[0] != row_indices.size:
+        raise ValueError("Packed reference logits do not match complete request rows")
     sub_cu = np.zeros(len(reference_reqs) + 1, dtype=np.int32)
     np.cumsum(np.diff(cu)[reference_reqs], out=sub_cu[1:])
     # Pack row/request indices as int64 and keep cu_num_logits as contiguous int32
@@ -349,7 +369,7 @@ def _sample_reference_requests(
     expanded_local_pos = input_batch.expanded_local_pos[rows]
     sampler = rejection_sampler.sampler
     processed = sampler.apply_sampling_params(
-        logits[rows],
+        logits if packed_logits else logits[rows],
         expanded_idx_mapping,
         input_batch.idx_mapping_np[reference_reqs],
         pos,
@@ -674,14 +694,17 @@ def try_dflash2_sparse_target_rejection(
         np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
     )
     reference_logits = None
+    reference_logits_packed = False
     if reference_reqs.size:
         logger.info_once(
             "DFlash2 target cutoff requires full-vocabulary reference sampling."
         )
         if fallback is None:
             return None
-        reference_logits = fallback()
-        if reference_reqs.size == idx.size or reference_logits is None:
+        reference_logits, reference_logits_packed, force_full = (
+            _gather_reference_logits(fallback, reference_reqs, input_batch)
+        )
+        if force_full or reference_reqs.size == idx.size or reference_logits is None:
             return DFlash2LogitsFallback(reference_logits)
     if not retain_ties:
         target_topk_ids = target_topk_ids[:, :req_top_k]
@@ -718,6 +741,7 @@ def try_dflash2_sparse_target_rejection(
             input_batch,
             rejection_sampler,
             speculator.draft_logits,
+            packed_logits=reference_logits_packed,
         )
         sampled.index_copy_(0, reqs, dense_sampled)
         num_sampled.index_copy_(0, reqs, dense_num_sampled)

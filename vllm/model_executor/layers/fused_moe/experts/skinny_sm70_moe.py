@@ -1068,7 +1068,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             and num_tokens <= 64
             and inter_dim % 32 == 0
             and w1.size(1) == inter_dim * 2
-            and w1_splitk in (8, 10, 16)
+            and w1_splitk in (4, 8, 10, 16)
             and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         ):
             torch.ops._C.skinny_moe_qpn_w13_silu_sm70(

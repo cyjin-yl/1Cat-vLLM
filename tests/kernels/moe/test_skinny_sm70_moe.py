@@ -319,6 +319,84 @@ def test_kernel_admission_reports_real_constraints(monkeypatch, change, reason):
         assert reason in actual
 
 
+@pytest.mark.parametrize(
+    "rows,split,has_fused,expected",
+    [
+        (20, 4, True, "fused"),
+        (28, 4, True, "fused"),
+        (53, 4, True, "fused"),
+        (64, 4, True, "fused"),
+        (65, 4, True, "separate"),
+        (20, 4, False, "separate"),
+        (20, 8, True, "fused"),
+        (20, 16, True, "fused"),
+    ],
+)
+def test_grouped_w13_silu_admits_native_split4(
+    monkeypatch, rows, split, has_fused, expected
+):
+    from vllm import _custom_ops as ops
+
+    monkeypatch.setenv("VLLM_SM70_SKINNY_W1_SPLITK", str(split))
+    monkeypatch.delenv("VLLM_SM70_SKINNY_W2_SPLITK", raising=False)
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._scale_mode = 0
+    experts._scale_caches = SimpleNamespace(
+        w1_scales_u8=torch.empty(0, dtype=torch.uint8),
+        w2_scales_u8=torch.empty(0, dtype=torch.uint8),
+        g1_t=torch.ones(1),
+        g2_t=torch.ones(1),
+    )
+    calls = []
+
+    def fused(*args):
+        assert args[-2] == split
+        args[-4].zero_()
+        calls.append("fused")
+
+    def grouped(*args):
+        args[8].zero_()
+        if not args[9]:
+            assert args[11] == split
+            calls.append("separate")
+
+    def activation(_activation, output, _input):
+        output.zero_()
+
+    def plan(ids, _experts):
+        n = ids.numel()
+        return (
+            torch.arange(n, dtype=torch.int32),
+            torch.zeros(n, dtype=torch.int32),
+            torch.full((n + 1,), n, dtype=torch.int32),
+        )
+
+    def reduce(out, *_args):
+        out.zero_()
+        return True
+
+    native = SimpleNamespace(skinny_moe_qpn_sm70=grouped)
+    if has_fused:
+        native.skinny_moe_qpn_w13_silu_sm70 = fused
+    monkeypatch.setattr(torch.ops, "_C", native)
+    monkeypatch.setattr(ops, "try_native_plan_skinny_routes_e256", plan)
+    monkeypatch.setattr(ops, "try_native_skinny_weighted_reduce", reduce)
+    monkeypatch.setattr(experts, "activation", activation)
+
+    experts._apply_grouped(
+        torch.empty(rows, 2048, dtype=torch.float16),
+        torch.zeros(rows, 2048, dtype=torch.float16),
+        torch.empty(1, 512, 1024, dtype=torch.uint8),
+        torch.empty(1, 2048, 128, dtype=torch.uint8),
+        torch.ones(rows, 8),
+        torch.zeros(rows, 8, dtype=torch.int64),
+        MoEActivation.SILU,
+        None,
+        False,
+    )
+    assert calls == [expected]
+
+
 # ---------------------------------------------------------------------------
 # Kernels, on SM70 and SM75
 # ---------------------------------------------------------------------------

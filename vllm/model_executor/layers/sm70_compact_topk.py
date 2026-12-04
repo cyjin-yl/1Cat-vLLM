@@ -9,14 +9,20 @@ from vllm.platforms import current_platform
 
 def compact_half_topk(
     logits: torch.Tensor,
+    *,
+    segmented: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Return a sorted top-64 probe; the caller must retain the tie guard.
 
     This does not implement the draft selector's tie contract. Never cast
     FP32 logits to FP16 to qualify: ranking uses the original FP16 values.
+
+    The segmented 124160-column candidate is opt-in until SM70 end-to-end
+    performance is qualified. Revision-1 libraries keep the wide selector.
     """
     wide_rev = getattr(torch.ops._C, "sm70_compact_half_topk_wide_revision", None)
-    max_width = 524288 if (wide_rev is not None and wide_rev() >= 1) else 65535
+    revision = wide_rev() if wide_rev is not None else 0
+    max_width = 524288 if revision >= 1 else 65535
     if (
         not logits.is_cuda
         or logits.dtype != torch.float16
@@ -33,6 +39,13 @@ def compact_half_topk(
     if width <= 65535:
         partial = torch.empty(
             (rows, ((width + 1023) // 1024) * 64),
+            dtype=torch.uint32,
+            device=logits.device,
+        )
+    elif segmented and revision >= 2 and width == 124160:
+        chunk_partials = ((width // 2 + 1023) // 1024) * 64
+        partial = torch.empty(
+            (rows, 2 * (chunk_partials + 64)),
             dtype=torch.uint32,
             device=logits.device,
         )

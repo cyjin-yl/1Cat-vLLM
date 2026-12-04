@@ -60,6 +60,43 @@ def test_half_source_values_and_live_graph(rows, width):
         assert all(len(set(row)) == 64 for row in ids.cpu().tolist())
 
 
+@pytest.mark.parametrize("rows", [1, 20, 40, 64])
+@torch.inference_mode()
+def test_segmented_top64_matches_wide_with_graph(rows):
+    revision = getattr(torch.ops._C, "sm70_compact_half_topk_wide_revision", None)
+    if revision is None or revision() < 2:
+        pytest.skip("Requires segmented compact selector revision 2")
+    backing = torch.empty(rows, 124192, device="cuda", dtype=torch.float16)
+    logits = backing[:, :124160]
+    logits.normal_()
+    assert compact_half_topk(logits, segmented=True) is not None
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        values, ids = compact_half_topk(logits, segmented=True)
+    for case in ("random", "ties", "zeros", "nonfinite"):
+        logits.normal_()
+        if case == "ties":
+            logits.fill_(-5)
+            logits[:, 62048:62112] = 2
+            logits[:, -1] = 2
+        elif case == "zeros":
+            logits.zero_()
+            logits[:, ::2] = -0.0
+        elif case == "nonfinite":
+            logits[:, 62079:62081] = float("nan")
+            logits[:, 0] = float("inf")
+            logits[:, -1] = -float("inf")
+        graph.replay()
+        ref_values, ref_ids = compact_half_topk(logits)
+        assert torch.equal(ids, ref_ids)
+        torch.testing.assert_close(values, ref_values, rtol=0, atol=0, equal_nan=True)
+        finite = torch.isfinite(ref_values)
+        assert torch.equal(
+            values.view(torch.int32)[finite],
+            ref_values.view(torch.int32)[finite],
+        )
+
+
 @torch.inference_mode()
 def test_fp32_source_never_qualifies():
     logits = torch.randn(8, 62080, device="cuda", dtype=torch.float32)

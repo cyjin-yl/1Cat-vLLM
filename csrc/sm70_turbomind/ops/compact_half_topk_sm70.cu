@@ -11,14 +11,18 @@
 #include <cub/block/block_radix_sort.cuh>
 
 template <int Items, bool Merge, typename IdT = int64_t,
-          bool SurfaceNaN = false>
+          bool SurfaceNaN = false, bool Segmented = false>
 __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
                                          float* values, IdT* ids, int n,
                                          int stride, int k, int width) {
   constexpr int Threads = 256, Tile = Threads * Items;
   using Sort = cub::BlockRadixSort<uint32_t, Threads, Items>;
   __shared__ typename Sort::TempStorage storage;
+  // In the segmented path x has two equal vocabulary chunks per row.
+  // Scratch and candidate rows are indexed by (row * 2 + chunk).
   const int64_t row = blockIdx.x;
+  const int64_t src_row = Segmented ? row / 2 : row;
+  const int chunk_base = Segmented ? (row % 2) * n : 0;
   uint32_t keys[Items];
 #pragma unroll
   for (int i = 0; i < Items; ++i) {
@@ -27,7 +31,9 @@ __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
       keys[i] = col < width ? partial[row * width + col] : 0;
     } else {
       const int index = blockIdx.y * Tile + col;
-      uint16_t bits = index < n ? __half_as_ushort(x[row * stride + index]) : 0;
+      uint16_t bits = index < n
+                          ? __half_as_ushort(x[src_row * stride + chunk_base + index])
+                          : 0;
       if ((bits & 0x7fff) == 0) bits = 0;
       const bool is_nan = (bits & 0x7fff) > 0x7c00;
       const uint16_t nan_order = SurfaceNaN ? 0xffffU : 0U;
@@ -43,10 +49,15 @@ __global__ void select_compact_half_keys(const half* x, uint32_t* partial,
     const int col = threadIdx.x * Items + i;
     if (col < k) {
       if constexpr (Merge) {
-        const int index = 0xffff - (keys[i] & 0xffff);
-        ids[row * k + col] = static_cast<IdT>(index);
-        if (values != nullptr) {
-          values[row * k + col] = __half2float(x[row * stride + index]);
+        if constexpr (Segmented) {
+          // Retain the narrow key until the final cross-chunk merge.
+          ids[row * k + col] = static_cast<IdT>(keys[i]);
+        } else {
+          const int index = 0xffff - (keys[i] & 0xffff);
+          ids[row * k + col] = static_cast<IdT>(index);
+          if (values != nullptr) {
+            values[row * k + col] = __half2float(x[row * stride + index]);
+          }
         }
       } else {
         partial[row * width + blockIdx.y * k + col] = keys[i];
@@ -106,7 +117,31 @@ __global__ void select_compact_half_wide_keys(
   }
 }
 
-int64_t sm70_compact_half_topk_wide_revision() { return 1; }
+// Each segment supplies its exact 64 winners. Reconstruct the original
+// wide key (including global rank-local ID tie order) before the final merge.
+__global__ void merge_compact_half_segments(
+    const half* x, const uint32_t* candidates, float* values, int64_t* ids,
+    int stride, int chunk_width) {
+  constexpr int K = 64;
+  using Sort = cub::BlockRadixSort<uint64_t, 2 * K, 1>;
+  __shared__ typename Sort::TempStorage storage;
+  const int64_t row = blockIdx.x;
+  const int lane = threadIdx.x;
+  const uint32_t narrow = candidates[row * 2 * K + lane];
+  const uint32_t index =
+      (lane / K) * chunk_width + (0xffffu - (narrow & 0xffffu));
+  uint64_t keys[1] = {
+      (uint64_t(narrow >> 16) << 32) | uint64_t(0xffffffffu - index)};
+  Sort(storage).SortDescending(keys, 0, 48);
+  if (lane < K) {
+    const uint32_t winner =
+        0xffffffffu - static_cast<uint32_t>(keys[0] & 0xffffffffULL);
+    ids[row * K + lane] = static_cast<int64_t>(winner);
+    values[row * K + lane] = __half2float(x[row * stride + winner]);
+  }
+}
+
+int64_t sm70_compact_half_topk_wide_revision() { return 2; }
 
 void sm70_compact_half_topk_out(const at::Tensor& x, at::Tensor partial,
                                 at::Tensor values, at::Tensor ids, int64_t k) {
@@ -145,6 +180,25 @@ void sm70_compact_half_topk_out(const at::Tensor& x, at::Tensor partial,
       select_compact_half_keys<16, true><<<x.size(0), 256, 0, stream>>>(
           data, partial.data_ptr<uint32_t>(), values.data_ptr<float>(),
           ids.data_ptr<int64_t>(), x.size(1), x.stride(0), k, width);
+  } else if (x.size(1) == 124160 && partial.scalar_type() == at::kUInt32) {
+    const int rows = x.size(0);
+    const int chunk_width = x.size(1) / 2;
+    const int tiles = (chunk_width + 1023) / 1024;
+    const int width = tiles * k;
+    TORCH_CHECK(width <= 4096 && partial.numel() == rows * 2 * (width + k));
+    auto* tile_keys = partial.data_ptr<uint32_t>();
+    auto* candidates = tile_keys + rows * 2 * width;
+    select_compact_half_keys<4, false, uint32_t, true, true>
+        <<<dim3(rows * 2, tiles), 256, 0, stream>>>(
+            data, tile_keys, nullptr, nullptr, chunk_width, x.stride(0), k,
+            width);
+    select_compact_half_keys<16, true, uint32_t, true, true>
+        <<<rows * 2, 256, 0, stream>>>(
+            data, tile_keys, nullptr, candidates, chunk_width, x.stride(0), k,
+            width);
+    merge_compact_half_segments<<<rows, 128, 0, stream>>>(
+        data, candidates, values.data_ptr<float>(), ids.data_ptr<int64_t>(),
+        x.stride(0), chunk_width);
   } else {
     int tiles1 = (x.size(1) + 1023) / 1024, w1 = tiles1 * k;
     int tiles2 = (w1 + 1023) / 1024, w2 = tiles2 * k;

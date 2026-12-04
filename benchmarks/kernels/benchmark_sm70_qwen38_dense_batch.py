@@ -19,7 +19,7 @@ from safetensors import safe_open
 from vllm import _custom_ops as _ops  # noqa: F401
 
 
-def weights(model, role, rank):
+def weights(model, role, rank, tp_size=4, hidden=2560):
     mapping = json.loads((model / "model.safetensors.index.json").read_text())[
         "weight_map"
     ]
@@ -29,7 +29,7 @@ def weights(model, role, rank):
         else (".linear_attn.out_proj.weight", ".self_attn.o_proj.weight")
     )
     names = sorted(n for n in mapping if "mtp" not in n and n.endswith(suffixes))
-    assert len(names) == 48, (role, len(names))
+    assert names, (role, len(names))
     result = []
     with ExitStack() as stack:
         handles = {}
@@ -41,8 +41,12 @@ def weights(model, role, rank):
                 )
             w = handles[file].get_tensor(name)
             if role == "output":
-                assert w.shape == (2560, 6144), (name, w.shape)
-                w = w[:, rank * 1536 : (rank + 1) * 1536]
+                assert w.ndim == 2 and w.shape[0] == hidden, (name, w.shape)
+                assert w.shape[1] % tp_size == 0, (name, w.shape)
+                local_k = w.shape[1] // tp_size
+                expected_k = 2048 if hidden == 2048 and tp_size == 2 else 1536
+                assert local_k == expected_k, (name, w.shape, tp_size)
+                w = w[:, rank * local_k : (rank + 1) * local_k]
             result.append(w.to(device="cuda", dtype=torch.float16).contiguous())
     return names, result
 
@@ -82,7 +86,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--rank", type=int, choices=range(4), default=0)
     parser.add_argument("--rows", default="2,4,8,16")
+    parser.add_argument("--tp-size", type=int, choices=(2, 4), default=4)
+    parser.add_argument("--hidden", type=int, choices=(2048, 2560), default=2560)
+    parser.add_argument("--role", choices=("router", "output", "both"), default="both")
     args = parser.parse_args()
+    if (args.hidden, args.tp_size) not in ((2560, 4), (2048, 2)):
+        parser.error(
+            "Only the existing H2560/TP4 and candidate H2048/TP2 are supported"
+        )
+    if args.rank >= args.tp_size:
+        parser.error("rank must be smaller than tp-size")
     torch.set_num_threads(1)
     torch.manual_seed(20260927 + args.rank)
     for name in (
@@ -98,11 +111,14 @@ def main():
         complete=False,
         endpoint=False,
         rank=args.rank,
+        tp_size=args.tp_size,
+        hidden=args.hidden,
         results=[],
         native_sha256=hashlib.sha256(native.read_bytes()).hexdigest(),
     )
-    for role in ("router", "output"):
-        names, ws = weights(args.model, role, args.rank)
+    roles = ("router", "output") if args.role == "both" else (args.role,)
+    for role in roles:
+        names, ws = weights(args.model, role, args.rank, args.tp_size, args.hidden)
         n, k = ws[0].shape
         for m in map(int, args.rows.split(",")):
             xs = [torch.randn(m, k, device="cuda", dtype=torch.float16) for _ in ws]

@@ -100,3 +100,27 @@ def test_dense_runtime_route_and_fallback_bits(m, role, n, k, limit, monkeypatch
     assert len(calls) == int(2 <= m <= limit)
     assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
     envs.disable_envs_cache()
+
+
+@pytest.mark.parametrize("m", (2, 5, 8, 10, 16, 20, 32, 40, 64))
+def test_tp2_local_output_projection_candidate(m):
+    torch.manual_seed(1712 + m)
+    n = k = 2048
+    weight = torch.randn(n, k, dtype=torch.float16, device="cuda") * 0.02
+    x = torch.randn(m, k, dtype=torch.float16, device="cuda")
+    storage = torch.full((m * n + 16,), 17, dtype=torch.float16, device="cuda")
+    actual = storage[8:-8].view(m, n)
+    op = torch.ops._C.qwen38_dense_batch_sm70_out
+    op(actual, x, weight)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(actual, x, weight)
+    for scale in (0, 0.001, 0.03, 0.1, 1, 3):
+        x.normal_(0, scale)
+        actual.fill_(float("nan"))
+        graph.replay()
+        expected = F.linear(x, weight)
+        # The serving path still requires the existing exact-FP16 contract.
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+        assert torch.all(storage[:8] == 17) and torch.all(storage[-8:] == 17)

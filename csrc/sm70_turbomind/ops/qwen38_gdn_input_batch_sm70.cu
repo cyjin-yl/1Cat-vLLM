@@ -2175,7 +2175,9 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
   const bool router_2048 = n == 256 && k == 2048;
   const bool out_2560 = n == 2560 && k == 1536;
   const bool out_2048 = n == 2048 && k == 1024;
-  TORCH_CHECK(router_2560 || router_2048 || out_2560 || out_2048,
+  const bool out_2048_tp2 = n == 2048 && k == 2048;
+  TORCH_CHECK(router_2560 || router_2048 || out_2560 || out_2048 ||
+                  out_2048_tp2,
               "Qwen3.8 dense batch supports only router/output projections");
   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
   const auto* w = reinterpret_cast<const half*>(weight.data_ptr());
@@ -2208,6 +2210,19 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
       launch_out(std::integral_constant<int, 5>{}, 1);
     else
       launch_out(std::integral_constant<int, 4>{}, 2);
+  } else if (out_2048_tp2) {
+    // Experimental TP2 local output geometry. Keep the serving admission
+    // unchanged until the exact FP16 and latency screen passes on SM70.
+    // K=2048 is divisible by 64*4; row blocks bound the accumulator count.
+    if (m <= 8)
+      dense_batch_out_smem_m8_kernel<4, 6, 2048, 2048, 1>
+          <<<dim3(256, 1), 128, 0, stream>>>(input, w, out, m);
+    else if (m <= 16)
+      dense_batch_out_smem_m8_kernel<4, 6, 2048, 2048, 2>
+          <<<dim3(256, 1), 128, 0, stream>>>(input, w, out, m);
+    else
+      dense_batch_out_smem_m8_kernel<4, 4, 2048, 2048, 4>
+          <<<dim3(256, (m + 31) / 32), 128, 0, stream>>>(input, w, out, m);
   } else {
     // Weight [2048, 1024] (4 MiB): read once per CTA across all M groups
     // (100% coalesced 128B cache-line loads into smem -> near 5.4 us HBM

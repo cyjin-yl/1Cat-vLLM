@@ -2828,7 +2828,7 @@ __global__ __launch_bounds__(
   static_assert(KUnroll == 0 || KUnroll == 1 || KUnroll == 2 || KUnroll == 4,
                 "M32 two-phase QPN8 K-unroll must be 0 (auto), 1, 2 or 4");
   if constexpr (FullRows) m = RowTiles * 8;
-  // A second CTA row covers the tail of M=41..64. Keep m as the full
+  // CTA rows cover M=41..80 in groups of 32. Keep m as the full
   // packed stride, including for the gated K16 handoff to the next op.
   constexpr bool multi_row = BlockScaled && !RowGroupInt8 && !FullRows &&
                              !FusedBA && RowTiles == 4;
@@ -2836,8 +2836,8 @@ __global__ __launch_bounds__(
   constexpr int kPhysicalWarps = SplitK / 2;
   constexpr int kRowTiles = RowTiles;
   constexpr int kOutputElements = kRowTiles * 256;
-  // Both CTA rows have at least nine rows. Keep the first two tiles
-  // unconditional and skip only whole, CTA-uniform tiles around mma.sync.
+  // At M=65 the last CTA has just one live row. Only skip whole tiles
+  // with a CTA-uniform predicate around mma.sync.
   const int active_rows = multi_row ? min(m - row_base, kRowTiles * 8)
                                     : kRowTiles * 8;
   // With four or five row tiles, unrolling four K groups exceeds 128 registers
@@ -2979,7 +2979,7 @@ __global__ __launch_bounds__(
       const unsigned* b = reinterpret_cast<const unsigned*>(weights);
 #pragma unroll
       for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
-        if (multi_row && row_tile >= 2 && row_tile * 8 >= active_rows) continue;
+        if (multi_row && row_tile > 0 && row_tile * 8 >= active_rows) continue;
         uint4 input01 = make_uint4(0, 0, 0, 0);
         uint4 input23 = make_uint4(0, 0, 0, 0);
         const int input_row_idx = row_base + row_tile * 8 + row;
@@ -3005,7 +3005,7 @@ __global__ __launch_bounds__(
 
 #pragma unroll
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
-      if (multi_row && row_tile >= 2 && row_tile * 8 >= active_rows) continue;
+      if (multi_row && row_tile > 0 && row_tile * 8 >= active_rows) continue;
 #pragma unroll
       for (int index = 0; index < 8; ++index) {
         if constexpr (kNAcc == 2) {
@@ -3130,7 +3130,8 @@ void launch_fp8_qpn8_m32_twophase_sm70(const uint8_t* codes,
   }
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-  const dim3 grid(n / 32, BlockScaled && !RowGroupInt8 && RowTiles == 4 && m > 40 ? 2 : 1);
+  constexpr bool multi_row = BlockScaled && !RowGroupInt8 && RowTiles == 4;
+  const dim3 grid(n / 32, multi_row ? (m + 31) / 32 : 1);
   kernel<<<grid, (32 * kPhysicalWarps * (Gated ? 2 : 1)), 0, stream>>>(
       codes, channel_scales, input, output, k16_output, n, k, m,
       vllm::sm70::Sm70FusedBa{});
@@ -5194,12 +5195,12 @@ void fp8_qpn8_dispatch_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
       group_scales.size(0) == k / 128 && group_scales.size(1) == packed_n / 32;
   const bool native_block_split =
       gated_silu ? split_k == 8 : (split_k == 12 || split_k == 16);
-  if (m > 8 && m <= 64 && block_scales && aligned_shape && native_block_split &&
+  if (m > 8 && m <= 80 && block_scales && aligned_shape && native_block_split &&
       accumulator_chains == 2 && !prefetch_codes && input.is_cuda() &&
       input.scalar_type() == torch::kFloat16 && input.is_contiguous() &&
       codes.is_contiguous() && group_scales.is_contiguous() &&
       qpn8_m32_native_enabled) {
-    // Pack once for the whole batch, including the second CTA row.
+    // All CTA rows share the same packed activation.
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     const auto stream = at::cuda::getCurrentCUDAStream();
     torch::Tensor packed_holder;
@@ -5318,8 +5319,8 @@ void fp8_qpn8_hc_dispatch_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Native block-scale [K/128, N_total/32] consumption for M=9..64.
-// M=41..64 shares one grid across two groups of up to 32 rows.
+// Native block-scale [K/128, N_total/32] consumption for M=9..80.
+// M=41..80 shares one grid across groups of up to 32 rows.
 // The caller supplies QPN8-packed codes
 // and block scales (as produced by fp8_qpn8_prepare_sm70) and either a
 // scattered [M, K] or pre-packed [K/16, M, 16] fp16 activation.
@@ -5357,8 +5358,8 @@ void fp8_qpn8_block_native_sm70_out(torch::Tensor out, torch::Tensor input,
       packed_input ? input.size(0) * input.size(2) : input.size(1);
   const int64_t n = out.size(1);
   const int64_t n_total = gated ? 2 * n : n;
-  TORCH_CHECK(m >= 9 && m <= 64,
-              "fp8_qpn8_block_native_sm70_out: M must be in [9, 64], got ", m);
+  TORCH_CHECK(m >= 9 && m <= 80,
+              "fp8_qpn8_block_native_sm70_out: M must be in [9, 80], got ", m);
   TORCH_CHECK(out.size(0) == m,
               "fp8_qpn8_block_native_sm70_out: output M mismatch");
   TORCH_CHECK(n > 0 && n % 32 == 0,

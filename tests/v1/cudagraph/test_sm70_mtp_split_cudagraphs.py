@@ -57,16 +57,18 @@ def _make_config(max_num_seqs: int, verifier_sizes: list[int]):
 
 @pytest.mark.parametrize("capability", [(7, 0), (7, 5)], ids=["volta", "turing"])
 @pytest.mark.parametrize(
-    ("max_num_seqs", "request_sizes", "verifier_sizes"),
+    ("tp", "max_num_seqs", "request_sizes", "verifier_sizes"),
     [
-        (1, [1], [1, 2, 4, 5, 8, 9, 18]),
-        (16, [1, 2, 4, 8, 9, 10, 12, 16], [5, 10, 20, 40, 45, 50, 60, 80]),
-        (16, [1, 2, 4, 6, 8, 12, 16], [5, 10, 20, 30, 40, 60, 80]),
-        (32, [1, 2, 4, 6, 8, 12, 16, 32], [5, 10, 20, 30, 40, 60, 80, 160]),
+        (4, 1, [1], [1, 2, 4, 5, 8, 9, 18]),
+        (2, 16, list(range(1, 17)), list(range(5, 81, 5))),
+        (4, 16, [1, 2, 4, 8, 9, 10, 12, 16], [5, 10, 20, 40, 45, 50, 60, 80]),
+        (4, 16, [1, 2, 4, 6, 8, 12, 16], [5, 10, 20, 30, 40, 60, 80]),
+        (4, 32, [1, 2, 4, 6, 8, 12, 16, 32], [5, 10, 20, 30, 40, 60, 80, 160]),
     ],
 )
 def test_split_managers_keep_exact_full_graph_shapes(
     monkeypatch,
+    tp: int,
     max_num_seqs: int,
     request_sizes: list[int],
     verifier_sizes: list[int],
@@ -95,6 +97,7 @@ def test_split_managers_keep_exact_full_graph_shapes(
     )
 
     config = _make_config(max_num_seqs, verifier_sizes)
+    config.parallel_config.tensor_parallel_size = tp
     shared_sizes = config.compilation_config.cudagraph_capture_sizes.copy()
     shared_max_size = config.compilation_config.max_cudagraph_capture_size
     target = CudaGraphManager(

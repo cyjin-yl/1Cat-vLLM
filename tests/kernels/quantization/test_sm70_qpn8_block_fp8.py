@@ -29,7 +29,9 @@ pytestmark = pytest.mark.skipif(
 def _chunk_policy(enabled):
     from vllm.config.sm70_native import Sm70NativeConfig
 
-    policy = Sm70NativeConfig(fp8_qpn8_m32_chunked=enabled)
+    policy = Sm70NativeConfig(
+        fp8_qpn8_m32_chunked=enabled, fp8_qpn8_m32_native=False
+    )
     policy.resolve("fp8")
     return "sm70:1:" + "".join(f"{len(value)}:{value}" for value in policy.values)
 
@@ -106,7 +108,9 @@ def test_block_dispatch_chunked_policy_and_graph(rows, gated):
 
 
 @pytest.mark.parametrize(
-    "rows", [17, 24, 25, 31, 32, 33, 40, 41, 45, 48, 49, 50, 56, 57, 60, 64]
+    "rows",
+    sorted({9, 16, 17, 24, 31, 32, 33, 41, 48, 49, 56, 57, 64, *range(10, 65, 5),
+            *range(65, 81)}),
 )
 @pytest.mark.parametrize("gated", [False, True])
 def test_block_dispatch_native_policy_and_graph(rows, gated):
@@ -119,7 +123,6 @@ def test_block_dispatch_native_policy_and_graph(rows, gated):
     codes, packed = torch.ops._C.fp8_qpn8_prepare_sm70(weight, scales)
     x = torch.empty(rows, k, device="cuda", dtype=torch.float16)
     out = x.new_empty(rows, n // 2 if gated else n)
-    reference = torch.empty_like(out)
     workspace = x.new_full((k, n), float("nan"))
     token = _native_block_policy()
     split = 8 if gated else 16
@@ -127,6 +130,10 @@ def test_block_dispatch_native_policy_and_graph(rows, gated):
         torch.ops._C.fp8_qpn8_gated_pair_sm70_out
         if gated
         else torch.ops._C.fp8_qpn8_gemm_sm70_out
+    )
+    small_result = torch.empty_like(out)
+    dequantized = weight.float() * scales.repeat_interleave(128, 0).repeat_interleave(
+        128, 1
     )
 
     def call():
@@ -150,28 +157,40 @@ def test_block_dispatch_native_policy_and_graph(rows, gated):
         call()
     for amplitude in (0.1, 0.3, 0.0):
         x.normal_(0, amplitude)
-        for start in range(0, rows, 8):
-            small(
-                reference[start : start + 8],
-                x[start : start + 8],
-                codes,
-                packed,
-                split,
-                2,
-                True,
-                False,
-            )
+        reference = x.float() @ dequantized.t()
+        if gated:
+            gate, up = reference.chunk(2, dim=-1)
+            reference = torch.nn.functional.silu(gate) * up
+        if not 33 <= rows <= 40:
+            for start in range(0, rows, 8):
+                small(
+                    small_result[start : start + 8],
+                    x[start : start + 8],
+                    codes,
+                    packed,
+                    split,
+                    2,
+                    True,
+                    False,
+                )
         for invoke in (call, graph.replay):
             out.fill_(float("nan"))
             invoke()
             assert torch.isfinite(out).all()
-            # Chunking preserves the established small-row reduction order.
-            assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
+            if not 33 <= rows <= 40:
+                assert torch.equal(out.view(torch.int16), small_result.view(torch.int16))
+            # Five row tiles use one accumulator chain. Compare every row to
+            # the original checkpoint, including the partial final CTA.
+            if amplitude == 0:
+                assert not torch.count_nonzero(out)
+            else:
+                error = (out.float() - reference).norm(dim=1) / reference.norm(dim=1)
+                assert error.max().item() < (2e-3 if gated else 1e-3)
             # Admission must avoid full-matrix reconstruction, including replay.
             assert workspace.isnan().all()
 
 
-@pytest.mark.parametrize("rows", [41, 48, 49, 56, 57])
+@pytest.mark.parametrize("rows", [41, 45, 48, 49, 50, 56, 57, 60, *range(65, 81)])
 def test_block_native_split12_tail_matches_full_grid(rows):
     import vllm._C  # noqa: F401
 
@@ -180,12 +199,18 @@ def test_block_native_split12_tail_matches_full_grid(rows):
     weight = (torch.randn(n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
     scales = torch.rand(n // 128, k // 128, device="cuda") * 0.01 + 0.002
     codes, packed = torch.ops._C.fp8_qpn8_prepare_sm70(weight, scales)
-    x = torch.randn(64, k, device="cuda", dtype=torch.float16) * 0.1
-    reference = x.new_empty(64, n)
+    x = torch.randn(80, k, device="cuda", dtype=torch.float16) * 0.1
+    reference = x.new_empty(80, n)
     out = x.new_full((rows, n), float("nan"))
     native = torch.ops._C.fp8_qpn8_block_native_sm70_out
     native(reference, x, codes, packed, 12, 0, False, False)
     native(out, x[:rows], codes, packed, 12, 0, False, False)
+    dequantized = weight.float() * scales.repeat_interleave(128, 0).repeat_interleave(
+        128, 1
+    )
+    expected = x[:rows].float() @ dequantized.t()
+    error = (out.float() - expected).norm(dim=1) / expected.norm(dim=1)
+    assert error.max().item() < 1e-3
     # Split-12 stripes 256 elements per tile across 192 threads. Padding
     # changes the packed stride but preserves each live row's reduction order.
     assert torch.isfinite(out).all()
@@ -195,12 +220,14 @@ def test_block_native_split12_tail_matches_full_grid(rows):
 @pytest.mark.parametrize(
     "enabled,rows,split,chains,gated",
     [
-        (None, 9, 8, 2, False),
+        (False, 9, 8, 2, False),
         (False, 32, 8, 2, True),
         (True, 33, 8, 2, False),
         (True, 17, 3, 2, False),
         (True, 17, 12, 1, False),
         (True, 17, 32, 2, True),
+        (None, 81, 16, 2, False),
+        (None, 81, 8, 2, True),
     ],
 )
 def test_block_dispatch_retains_prefill_fallback(enabled, rows, split, chains, gated):
@@ -228,7 +255,7 @@ def test_block_dispatch_retains_prefill_fallback(enabled, rows, split, chains, g
         chains,
         False,
         gated,
-        native_policy=_chunk_policy(enabled),
+        native_policy=_native_block_policy() if enabled is None else _chunk_policy(enabled),
     )
     assert torch.isfinite(workspace).all()
     torch.testing.assert_close(out, reference, rtol=0, atol=0)
@@ -432,7 +459,7 @@ def test_volta_turbomind_copy_follows_decode_rows(
     assert hasattr(layer, "_sm70_block_fp8_turbomind_packed_weight") == copy
 
 
-@pytest.mark.parametrize("m", [0, 1, 5, 8, 9, 20, 40, 64])
+@pytest.mark.parametrize("m", [0, 1, 5, 8, 9, 20, 40, 64, 65, 70, 75, 80, 81])
 @pytest.mark.parametrize("turbomind_copy", [True, False])
 def test_block_qpn8_fused_gated_silu_matches_reference(
     default_vllm_config, m, turbomind_copy
@@ -464,7 +491,7 @@ def test_sm70_block_native_and_ba_split_revision_ops_bound():
     assert torch.ops._C.fp8_qpn8_ba_split_geometry_revision() >= 1
 
 
-@pytest.mark.parametrize("m", [20, 36, 40, 72, 128, 192])
+@pytest.mark.parametrize("m", [20, 36, 40, 65, 70, 72, 75, 80, 81, 128, 192])
 def test_block_qpn8_row_blocks_and_cudagraph_reuse_prefill_workspace(
     default_vllm_config, m
 ):

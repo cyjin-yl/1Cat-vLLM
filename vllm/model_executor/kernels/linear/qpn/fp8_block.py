@@ -43,11 +43,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
-# Block-scale QPN8 single-launch bound. M=9..64 uses native two-phase
-# QPN8, and M=65..128 uses 32-row native QPN8 blocks when the optional second
+# Block-scale QPN8 single-launch bound. M=9..80 uses native two-phase
+# QPN8, and M=81..128 uses 32-row native QPN8 blocks when the optional second
 # TurboMind layout is omitted.
 _QPN8_MAX_M = 8
-_QPN8_BATCH_NATIVE_MAX_M = 64
+_QPN8_BATCH_NATIVE_MAX_M = 80
 _QPN8_ROW_BLOCK = 32
 _QPN8_ROW_BLOCKS_MAX = 128
 _turbomind_headroom_cache: dict[tuple[int, int], bool] = {}
@@ -241,7 +241,8 @@ def _qpn8_native_linear_write(
                     )
             return
         if (
-            x.shape[0] <= _QPN8_BATCH_NATIVE_MAX_M
+            # Limit repeated eight-row launches for non-native splits.
+            x.shape[0] <= 8 * _QPN8_MAX_M
             and split_k in (4, 8, 12, 16, 32)
             and accumulator_chains in (1, 2)
             and (split_k != 12 or (accumulator_chains == 2 and not prefetch_codes))
@@ -638,9 +639,9 @@ class QPN8Fp8BlockScaledMMLinearKernel(TurboMindFp8LinearKernel):
                 if not fits:
                     logger.info_once(
                         "Skipping optional Volta TurboMind block-FP8 prefill "
-                        "copy due to memory headroom (%.2f GiB free); M=9..64 "
-                        "uses native block QPN8 and larger M uses prefill "
-                        "scratch.",
+                        "copy due to memory headroom (%.2f GiB free); eligible "
+                        "M=9..80 uses native block QPN8, M=81..128 uses row "
+                        "blocks and larger M uses prefill scratch.",
                         free_bytes / 1024**3,
                     )
             return fits

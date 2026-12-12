@@ -1,0 +1,54 @@
+name: Verify SM70 MTP wheel
+on:
+  push:
+    branches: [ci/verify-sm70-mtp-1212]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  graph-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      UV_NO_CACHE: '1'
+      HF_HUB_OFFLINE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bda036d0b5116f15b056555f01e1092d48f13b40
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v5
+        with:
+          github-token: ${{ github.token }}
+          run-id: 48952467244
+          name: sm70-cu128-bda036d0b5116f15b056555f01e1092d48f13b40
+          path: dist
+      - name: Install the exact wheel and isolate its original tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = bda036d0b5116f15b056555f01e1092d48f13b40
+          echo 'e6c04b60fa5e4775cb2a212928266a47b2d2ee4584554552b5701251898a01b5  dist/1cat_vllm-0.1.dev1+gbda036d0b.cu128-cp312-cp312-linux_x86_64.whl' | sha256sum -c -
+          sha256sum -c dist/SHA256SUMS
+          python -m pip install uv
+          uv pip install --system pytest dist/*.whl
+          cp --parents tests/v1/{cudagraph/test_sm70_mtp_split_cudagraphs,attention/test_sm70_flash_v100_policy}.py "$RUNNER_TEMP"
+      - name: Exercise capture sizes, verifier and draft dispatch from the built distribution
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, sysconfig, torch, vllm, vllm._C
+          root = pathlib.Path(sysconfig.get_paths()['platlib']).resolve()
+          for module in (vllm, vllm._C):
+              assert pathlib.Path(module.__file__).resolve().is_relative_to(root)
+          for op in ('fp8_qpn8_block_native_sm70_out', 'fp8_qpn8_dispatch_sm70_out'):
+              print(getattr(torch.ops._C, op).default._schema)
+          PY
+          python -m pytest -v --noconftest \
+            tests/v1/cudagraph/test_sm70_mtp_split_cudagraphs.py \
+            tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_nomtp_cudagraph_capture_sizes_cover_concurrency \
+            tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency \
+            tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded

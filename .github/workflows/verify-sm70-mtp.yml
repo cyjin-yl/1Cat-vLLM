@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bda036d0b5116f15b056555f01e1092d48f13b40
+          ref: e787f7a921d0abfc7ccfef1f042e21314a5d39d6
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -23,14 +23,14 @@ jobs:
       - uses: actions/download-artifact@v5
         with:
           github-token: ${{ github.token }}
-          run-id: 48952467244
-          name: sm70-cu128-bda036d0b5116f15b056555f01e1092d48f13b40
+          run-id: 48970586327
+          name: sm70-cu128-e787f7a921d0abfc7ccfef1f042e21314a5d39d6
           path: dist
       - name: Install the exact wheel and isolate its original tests
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = bda036d0b5116f15b056555f01e1092d48f13b40
-          echo 'e6c04b60fa5e4775cb2a212928266a47b2d2ee4584554552b5701251898a01b5  dist/1cat_vllm-0.1.dev1+gbda036d0b.cu128-cp312-cp312-linux_x86_64.whl' | sha256sum -c -
+          test "$(git rev-parse HEAD)" = e787f7a921d0abfc7ccfef1f042e21314a5d39d6
+          echo 'f2e23cda73bce46e82432d5a8d3ea798dd1490ddb7cf5017dbd3e4be32f59752  dist/1cat_vllm-0.1.dev1+ge787f7a92.cu128-cp312-cp312-linux_x86_64.whl' | sha256sum -c -
           sha256sum -c dist/SHA256SUMS
           # A CPU runner has no driver installation. Load NVIDIA's matching driver library for
           # dynamic linking and operator registration. None of these tests launch a GPU kernel.

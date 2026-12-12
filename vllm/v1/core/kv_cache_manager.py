@@ -845,8 +845,7 @@ class KVCacheManager:
         request: Request,
         prefill_leaders: Sequence[tuple[Request, int, int]] = (),
     ) -> bool:
-        """True if an active prefill leader in this step is already computing a
-        shared full block or partial-prefix boundary (>=256 tokens) for ``request``."""
+        """Wait for a shared block or partial snapshot produced by this step."""
         cache = self.partial_cache
         if cache is None or request.skip_reading_prefix_cache:
             return False
@@ -871,6 +870,7 @@ class KVCacheManager:
                         return True
         if not prefill_leaders:
             return False
+        block_size = self.partial_block_size
         req_lora = request.lora_request.lora_int_id if request.lora_request else 0
         for leader, leader_start, leader_end in prefill_leaders:
             if (
@@ -882,28 +882,35 @@ class KVCacheManager:
             leader_lora = leader.lora_request.lora_int_id if leader.lora_request else 0
             if leader_lora != req_lora:
                 continue
-            blk_idx = leader_start // self.hash_block_size
+            # A hash may cover only the smallest group (e.g. 8 tokens for
+            # a ring alongside 4096-token recurrent state). Only the chained
+            # hash at a joint block boundary proves a reusable full prefix.
+            # The follower must still compute its last token for logits.
+            boundary = (leader_start // block_size + 1) * block_size
+            blk_idx = boundary // self.hash_block_size - 1
             if (
-                blk_idx < len(leader.block_hashes)
+                boundary <= leader_end
+                and boundary < request.num_tokens
+                and blk_idx < len(leader.block_hashes)
                 and blk_idx < len(request.block_hashes)
-                and leader_start <= blk_idx * self.hash_block_size < leader_end
                 and leader.block_hashes[blk_idx] == request.block_hashes[blk_idx]
             ):
                 return True
-            if request.prefix_cache_boundaries and leader.prefix_cache_boundaries:
-                for b in request.prefix_cache_boundaries:
-                    if (
-                        128 <= b < request.num_prompt_tokens
-                        and b % self.partial_block_size
-                        and leader_start < b <= leader.num_prompt_tokens
-                        and b in leader.prefix_cache_boundaries
-                        and b // self.partial_block_size * self.partial_block_size
-                        <= hashed
-                        and self._partial_key(request, b)
-                        == self._partial_key(leader, b)
-                        and not cache.contains(self._partial_key(request, b))
-                    ):
-                        return True
+            # allocate_slots only snapshots the end of a prefill step.
+            if (
+                leader_end in request.prefix_cache_boundaries
+                and leader_end in leader.prefix_cache_boundaries
+                and leader_start < leader_end
+                and 128 <= leader_end < request.num_prompt_tokens
+                and leader_end < leader.num_prompt_tokens
+                and leader_end % block_size
+                and leader_end // block_size * block_size <= hashed
+            ):
+                key = self._partial_key(request, leader_end)
+                if key == self._partial_key(leader, leader_end) and not cache.contains(
+                    key
+                ):
+                    return True
         return False
 
     def _reclaim_partial_blocks(

@@ -973,6 +973,78 @@ def test_gen_tail_coalescing_skips_entry_the_tail_checkpoint_covers(budget):
     assert ends[-2:] == [33792, 34700]
 
 
+def test_inflight_wait_requires_a_reusable_hybrid_prefix(monkeypatch):
+    import torch
+
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.kv_cache_interface import (
+        CircularBufferSpec,
+        FullAttentionSpec,
+        KVCacheConfig,
+        KVCacheGroupSpec,
+        MambaSpec,
+    )
+
+    full = FullAttentionSpec(
+        block_size=4096, num_kv_heads=1, head_size=4, dtype=torch.float16
+    )
+    ring = CircularBufferSpec(
+        block_size=8, num_kv_heads=1, head_size=4, head_size_v=0, dtype=torch.float16
+    )
+    mamba = MambaSpec(
+        block_size=4096,
+        shapes=((4,),),
+        dtypes=(torch.float16,),
+        mamba_cache_mode="align",
+    )
+    groups = [
+        KVCacheGroupSpec(["qsa"], full),
+        KVCacheGroupSpec(["ring"], ring),
+        KVCacheGroupSpec(["gdn"], mamba),
+    ]
+    cm = KVCacheManager(
+        KVCacheConfig(64, [], groups), 16384, 8, partial_prefix_cache=True
+    )
+    monkeypatch.setattr(
+        kv_cache_utils, "NONE_HASH", BlockHash(bytes(32)), raising=False
+    )
+    hasher = kv_cache_utils.get_request_block_hasher(8, sha256)
+
+    def make(name, tokens, boundaries=()):
+        return Request(
+            request_id=name,
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(
+                max_tokens=32, extra_args={"prefix_cache_boundaries": list(boundaries)}
+            ),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    wait = cm.should_wait_for_inflight_snapshot
+    tokens = list(range(8200))
+    short = make("short", tokens[:28])
+    sibling = make("sibling", tokens[:8] + [1] * 20)
+    assert not wait(sibling, [(short, 0, 28)])
+
+    leader = make("leader", tokens, [128])
+    follower = make("follower", tokens, [128])
+    assert not wait(follower, [(leader, 0, 64)])
+    assert wait(follower, [(leader, 0, 128)])
+    assert not wait(follower, [(leader, 0, 256)])
+    assert wait(follower, [(leader, 128, 4096)])
+    assert not wait(make("last", tokens[:4096]), [(leader, 0, 4096)])
+    assert wait(make("next", tokens[:4097]), [(leader, 0, 4096)])
+    # The first and last 8 tokens match, but the chained prefix differs.
+    different = make("different", tokens[:1024] + [0] + tokens[1025:])
+    assert not wait(different, [(leader, 0, 4096)])
+    assert not wait(different, [(leader, 4096, 8192)])
+    assert not wait(follower, [(leader, 4096, 4104)])
+    assert wait(follower, [(leader, 4096, 8192)])
+
+
 def test_partial_prefix_pins_full_parent_blocks_and_deduplicates_swarm_leaders():
     import torch
 

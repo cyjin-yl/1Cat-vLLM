@@ -105,7 +105,9 @@ def test_block_dispatch_chunked_policy_and_graph(rows, gated):
             assert workspace.isnan().all()
 
 
-@pytest.mark.parametrize("rows", [17, 24, 31, 32, 33, 40, 41, 45, 48, 49, 50, 60, 64])
+@pytest.mark.parametrize(
+    "rows", [17, 24, 25, 31, 32, 33, 40, 41, 45, 48, 49, 50, 56, 57, 60, 64]
+)
 @pytest.mark.parametrize("gated", [False, True])
 def test_block_dispatch_native_policy_and_graph(rows, gated):
     import vllm._C  # noqa: F401
@@ -167,6 +169,27 @@ def test_block_dispatch_native_policy_and_graph(rows, gated):
             assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
             # Admission must avoid full-matrix reconstruction, including replay.
             assert workspace.isnan().all()
+
+
+@pytest.mark.parametrize("rows", [41, 48, 49, 56, 57])
+def test_block_native_split12_tail_matches_full_grid(rows):
+    import vllm._C  # noqa: F401
+
+    torch.manual_seed(297)
+    k, n = 2304, 256
+    weight = (torch.randn(n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+    scales = torch.rand(n // 128, k // 128, device="cuda") * 0.01 + 0.002
+    codes, packed = torch.ops._C.fp8_qpn8_prepare_sm70(weight, scales)
+    x = torch.randn(64, k, device="cuda", dtype=torch.float16) * 0.1
+    reference = x.new_empty(64, n)
+    out = x.new_full((rows, n), float("nan"))
+    native = torch.ops._C.fp8_qpn8_block_native_sm70_out
+    native(reference, x, codes, packed, 12, 0, False, False)
+    native(out, x[:rows], codes, packed, 12, 0, False, False)
+    # Split-12 stripes 256 elements per tile across 192 threads. Padding
+    # changes the packed stride but preserves each live row's reduction order.
+    assert torch.isfinite(out).all()
+    torch.testing.assert_close(out, reference[:rows], rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(

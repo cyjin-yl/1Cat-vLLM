@@ -2836,6 +2836,10 @@ __global__ __launch_bounds__(
   constexpr int kPhysicalWarps = SplitK / 2;
   constexpr int kRowTiles = RowTiles;
   constexpr int kOutputElements = kRowTiles * 256;
+  // Both CTA rows have at least nine rows. Keep the first two tiles
+  // unconditional and skip only whole, CTA-uniform tiles around mma.sync.
+  const int active_rows = multi_row ? min(m - row_base, kRowTiles * 8)
+                                    : kRowTiles * 8;
   // With four or five row tiles, unrolling four K groups exceeds 128 registers
   // and prevents a second CTA from residing on an SM70 SM.
   constexpr int kKUnroll =
@@ -2975,6 +2979,7 @@ __global__ __launch_bounds__(
       const unsigned* b = reinterpret_cast<const unsigned*>(weights);
 #pragma unroll
       for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
+        if (multi_row && row_tile >= 2 && row_tile * 8 >= active_rows) continue;
         uint4 input01 = make_uint4(0, 0, 0, 0);
         uint4 input23 = make_uint4(0, 0, 0, 0);
         const int input_row_idx = row_base + row_tile * 8 + row;
@@ -3000,6 +3005,7 @@ __global__ __launch_bounds__(
 
 #pragma unroll
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
+      if (multi_row && row_tile >= 2 && row_tile * 8 >= active_rows) continue;
 #pragma unroll
       for (int index = 0; index < 8; ++index) {
         if constexpr (kNAcc == 2) {
@@ -3081,8 +3087,8 @@ __global__ __launch_bounds__(
         if (element < kOutputElements) reduce_slot(element, slot);
       }
     } else {
-      // Preserve the measured M32 reduction schedule.
-      for (int element = threadIdx.x; element < kOutputElements;
+      // Reduce only live rows in both phases, including a partial last tile.
+      for (int element = threadIdx.x; element < active_rows * 32;
            element += blockDim.x) {
         reduce_slot(element, element / kThreads);
       }

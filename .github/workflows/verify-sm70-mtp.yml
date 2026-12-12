@@ -37,12 +37,77 @@ jobs:
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
           sudo dpkg -i cuda-keyring_1.1-1_all.deb
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cuda-compat-12-8 libnuma1
+          sudo apt-get install -y --no-install-recommends cuda-compat-12-8 cuda-cuobjdump-12-8 libnuma1
           echo "LD_LIBRARY_PATH=/usr/local/cuda-12.8/compat:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           python -m pip install uv
           uv pip install --system pytest dist/*.whl
           cp --parents tests/v1/{cudagraph/test_sm70_mtp_split_cudagraphs,attention/test_sm70_flash_v100_policy}.py "$RUNNER_TEMP"
+      - name: Inspect packed block FP8 Volta machine code in the installed wheel
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, re, subprocess, sysconfig
+          lib = pathlib.Path(sysconfig.get_paths()['platlib']) / 'vllm' / '_C.abi3.so'
+          dump = ['/usr/local/cuda-12.8/bin/cuobjdump', '--gpu-architecture', 'sm_70']
+          usage = subprocess.check_output([*dump, '--dump-resource-usage', lib], text=True)
+          names = sorted(set(re.findall(r'Function\s+([^:\s]*fp8_qpn8_m32_twophase_sm70_kernel[^:\s]*):', usage)))
+          assert names, 'Missing two-phase native kernels'
+          pretty = subprocess.check_output(['c++filt', *names], text=True).splitlines()
+          expected = {(8, 'true'), (12, 'false'), (16, 'false')}
+          found = set()
+          for symbol, signature in zip(names, pretty, strict=True):
+              match = re.search(r'twophase_sm70_kernel<(\d+), true, (true|false), false, false, true, 4, (\d+), false>', signature)
+              if not match:
+                  continue
+              kind = int(match[1]), match[2]
+              sass = subprocess.check_output([*dump, '--dump-sass', '--function', symbol, lib], text=True)
+              assert symbol in sass and 'SR_CTAID.Y' in sass and 'HMMA.' in sass and 'BAR.SYNC' in sass, signature
+              print('sm70 packed split/gated', kind, 'unroll', match[3], 'static HMMA', sass.count('HMMA.'), 'barriers', sass.count('BAR.SYNC'))
+              found.add(kind)
+          assert expected <= found, (expected, found)
+          PY
+      - name: Compare production and candidate TP2 MTP4 descriptors without CUDA capture
+        if: ${{ !cancelled() }}
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import runpy
+          from vllm.v1.worker.gpu.cudagraph_utils import (
+              CudaGraphManager, CUDAGraphMode, _split_sm70_mtp_manager_capture_sizes,
+          )
+          make = runpy.run_path('tests/v1/cudagraph/test_sm70_mtp_split_cudagraphs.py')['_make_config']
+          for name, sizes, padded in [
+              ('production', [5, 10, 20, 40, 80], [8, 16, 16, 16, 16, 16, 16]),
+              ('candidate', [5, 10, 20, 40, 45, 50, 60, 80], [8, 9, 10, 12, 12, 16, 16]),
+          ]:
+              config = make(16, sizes)
+              config.parallel_config.tensor_parallel_size = 2
+              for width in (5, 1):
+                  # Exercise only the split size, candidate construction and descriptor lookup.
+                  # Device detection, CUDA capture and graph replay require an actual GPU.
+                  m = object.__new__(CudaGraphManager)
+                  m.vllm_config = config
+                  m.tp_size = config.parallel_config.tensor_parallel_size
+                  m.max_num_reqs = config.scheduler_config.max_num_seqs
+                  m.decode_query_len, m.decode_query_lens = width, (width,)
+                  m.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+                  m._sm70_dflash2_tail_graphs = m._adaptive_mtp_tail_graphs = False
+                  m._capture_descs = {}
+                  m._capture_sizes = _split_sm70_mtp_manager_capture_sizes(config, width)
+                  m._init_candidates()
+                  m._graphs_captured = True
+                  for batch, expected in zip((8, 9, 10, 11, 12, 13, 16), padded, strict=True):
+                      desc = m.dispatch(batch, batch * width, width)
+                      assert desc.cg_mode == CUDAGraphMode.FULL
+                      assert (desc.num_reqs, desc.num_tokens) == (expected, width * expected), desc
+                      print(name, 'width', width, 'requests', batch, 'rows', desc.num_tokens)
+                  assert m.dispatch(17, 17 * width, width).cg_mode == CUDAGraphMode.NONE
+                  assert config.compilation_config.cudagraph_capture_sizes == sizes
+          PY
       - name: Exercise capture sizes, verifier and draft dispatch from the built distribution
+        if: ${{ !cancelled() }}
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail

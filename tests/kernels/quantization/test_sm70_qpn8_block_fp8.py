@@ -355,30 +355,48 @@ def test_concurrent_streams_keep_their_own_prefill_buffer(
         assert ((y.float() - expected).norm() / expected.norm()).item() < 1e-3
 
 
-@pytest.mark.parametrize("m", [9, 64])
-def test_volta_medium_prefill_keeps_original_turbomind_output(default_vllm_config, m):
+@pytest.mark.parametrize("m", [9, 64, 65, 70, 75, 80, 81, 128])
+@pytest.mark.parametrize("k", [1024, 4096])
+def test_volta_medium_prefill_with_both_layouts(default_vllm_config, m, k):
     if torch.cuda.get_device_capability()[0:2] not in ((7, 0), (7, 2)):
         pytest.skip("Volta retains the TurboMind fallback layout")
 
-    layer, _ = _layer(1536, 4096)
-    kernel = QPN8Fp8BlockScaledMMLinearKernel(_config(1536, 4096))
+    layer, reference = _layer(1536, k)
+    kernel = QPN8Fp8BlockScaledMMLinearKernel(_config(1536, k))
     kernel.process_weights_after_loading(layer)
-    x = torch.randn(m, 4096, device="cuda", dtype=torch.float16)
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
     expected = torch.empty((m, 1536), device="cuda", dtype=torch.float16)
-    # The kernel calls the original operator with its bound native policy.
-    # TurboMind keeps one dispatch cache per policy, so the reference uses the
-    # same binding instead of the process-wide legacy one.
-    kernel.native_ops.fp8_gemm_sm70_out(
-        expected,
-        x,
-        layer._sm70_block_fp8_turbomind_packed_weight,
-        layer._sm70_block_fp8_turbomind_packed_scales,
-        128,
-        layer._qpn8_fallback_k_ld,
-        layer._qpn8_fallback_q_ld,
-        False,
-    )
-    torch.testing.assert_close(kernel.apply_weights(layer, x), expected, rtol=0, atol=0)
+    if k == 4096 and m <= 80 and torch.cuda.get_device_capability() == (7, 0):
+        # The eligible shape uses QPN8 even with a TurboMind copy. Build the
+        # exact expected result from independent small-row launches.
+        for start in range(0, m, 8):
+            kernel.native_ops.fp8_qpn8_gemm_sm70_out(
+                expected[start : start + 8],
+                x[start : start + 8],
+                layer._sm70_block_fp8_qpn8_packed_codes,
+                layer._sm70_block_fp8_qpn8_packed_scales,
+                16,
+                2,
+                True,
+                False,
+            )
+    else:
+        # TurboMind keeps a separate dispatch cache per native policy.
+        kernel.native_ops.fp8_gemm_sm70_out(
+            expected,
+            x,
+            layer._sm70_block_fp8_turbomind_packed_weight,
+            layer._sm70_block_fp8_turbomind_packed_scales,
+            128,
+            layer._qpn8_fallback_k_ld,
+            layer._qpn8_fallback_q_ld,
+            False,
+        )
+    actual = kernel.apply_weights(layer, x)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    full = x.float() @ reference.t()
+    error = (actual.float() - full).norm(dim=1) / full.norm(dim=1)
+    assert error.max().item() < 1e-3
 
 
 @pytest.mark.parametrize("m", [9, 20, 40, 64, 512])

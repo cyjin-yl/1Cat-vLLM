@@ -15,7 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: e787f7a921d0abfc7ccfef1f042e21314a5d39d6
+          ref: de028d01f9d10203b0dad8a21ae1855ba78cfd7b
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -26,10 +27,11 @@ jobs:
           run-id: 48970586327
           name: sm70-cu128-e787f7a921d0abfc7ccfef1f042e21314a5d39d6
           path: dist
-      - name: Install the exact wheel and isolate its original tests
+      - name: Bind the tests to the original wheel source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = e787f7a921d0abfc7ccfef1f042e21314a5d39d6
+          test "$(git rev-parse HEAD^)" = e787f7a921d0abfc7ccfef1f042e21314a5d39d6
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude)tests/**'
           echo 'f2e23cda73bce46e82432d5a8d3ea798dd1490ddb7cf5017dbd3e4be32f59752  dist/1cat_vllm-0.1.dev1+ge787f7a92.cu128-cp312-cp312-linux_x86_64.whl' | sha256sum -c -
           sha256sum -c dist/SHA256SUMS
           # A CPU runner has no driver installation. Load NVIDIA's matching driver library for
@@ -42,7 +44,8 @@ jobs:
           echo "LD_LIBRARY_PATH=/usr/local/cuda-12.8/compat:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
           python -m pip install uv
           uv pip install --system pytest dist/*.whl
-          cp --parents tests/v1/{cudagraph/test_sm70_mtp_split_cudagraphs,attention/test_sm70_flash_v100_policy}.py "$RUNNER_TEMP"
+          cp --parents tests/v1/{cudagraph/test_sm70_mtp_split_cudagraphs,attention/test_sm70_flash_v100_policy}.py \
+            tests/engine/test_arg_utils.py tests/config/test_runtime_default_ownership.py "$RUNNER_TEMP"
       - name: Inspect packed block FP8 Volta machine code in the installed wheel
         working-directory: ${{ runner.temp }}
         run: |
@@ -122,6 +125,9 @@ jobs:
           PY
           python -m pytest -v --noconftest \
             tests/v1/cudagraph/test_sm70_mtp_split_cudagraphs.py \
+            tests/config/test_runtime_default_ownership.py::test_deferred_mtp4_graph_sizes_follow_resolved_split_policy \
+            tests/engine/test_arg_utils.py::test_sm70_mtp_split_cudagraphs_are_opt_in \
+            tests/engine/test_arg_utils.py::test_sm70_mtp_split_cudagraphs_cover_production_batches \
             tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_nomtp_cudagraph_capture_sizes_cover_concurrency \
             tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency \
             tests/v1/attention/test_sm70_flash_v100_policy.py::test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded

@@ -404,7 +404,8 @@ def test_sm70_mtp_split_cudagraphs_are_opt_in(monkeypatch):
     assert args.compilation_config.cudagraph_capture_sizes is None
 
 
-def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
+@pytest.mark.parametrize("budget", [40, 45, 50, 80])
+def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch, budget):
     args = _apply_sm70_defaults(
         monkeypatch,
         env={
@@ -412,8 +413,10 @@ def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
             "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
         },
         max_num_seqs=16,
+        max_num_batched_tokens=budget,
     )
 
+    assert args.compilation_config.max_cudagraph_capture_size == budget
     assert args.compilation_config.cudagraph_capture_sizes == [
         5,
         10,
@@ -421,6 +424,8 @@ def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
         20,
         30,
         40,
+        45,
+        50,
         60,
         80,
     ]

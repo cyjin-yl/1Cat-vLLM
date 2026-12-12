@@ -144,6 +144,29 @@ def test_unqualified_model_keeps_collective_default(monkeypatch):
     assert not cfg.parallel_config.communication.value("gemma_rms_tp2")
 
 
+@pytest.mark.parametrize("split", [None, True, False])
+@pytest.mark.parametrize("budget", [40, 45, 50, 80])
+def test_deferred_mtp4_graph_sizes_follow_resolved_split_policy(
+    monkeypatch, split, budget
+):
+    cfg = engine(tp=2, spec="mtp", compile_graph=True, split_draft_graphs=split)
+    cfg.scheduler_config.max_num_seqs = 16
+    cfg.scheduler_config.max_num_batched_tokens = budget
+    cfg.speculative_config.num_speculative_tokens = 4
+    cfg.speculative_config.num_speculative_state_tokens = lambda: 4
+    apply(cfg, monkeypatch)
+
+    graphs = cfg.compilation_config
+    assert graphs.runtime.split_draft_graphs is (split is not False)
+    if split is False:
+        assert 45 not in graphs.cudagraph_capture_sizes
+        assert 50 not in graphs.cudagraph_capture_sizes
+        assert graphs.max_cudagraph_capture_size == (80 if budget == 80 else 40)
+    else:
+        assert graphs.cudagraph_capture_sizes == [5, 10, 15, 20, 30, 40, 45, 50, 60, 80]
+        assert graphs.max_cudagraph_capture_size == budget
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_engines_do_not_inherit_auto_defaults(monkeypatch, reverse):
     fast = engine(spec="mtp")

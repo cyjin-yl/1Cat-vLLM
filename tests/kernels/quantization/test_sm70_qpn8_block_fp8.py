@@ -105,7 +105,7 @@ def test_block_dispatch_chunked_policy_and_graph(rows, gated):
             assert workspace.isnan().all()
 
 
-@pytest.mark.parametrize("rows", [17, 24, 31, 32, 33, 40])
+@pytest.mark.parametrize("rows", [17, 24, 31, 32, 33, 40, 41, 45, 48, 49, 50, 60, 64])
 @pytest.mark.parametrize("gated", [False, True])
 def test_block_dispatch_native_policy_and_graph(rows, gated):
     import vllm._C  # noqa: F401

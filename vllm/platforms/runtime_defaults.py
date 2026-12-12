@@ -236,6 +236,10 @@ def _sm70_mtp_cudagraph_capture_sizes(
     request_sizes = {
         size for size in _SM70_MTP_CUDAGRAPH_REQUEST_SIZES if size <= max_graph_reqs
     }
+    # MTP4 crosses the 40-row verifier boundary at nine requests. Keep
+    # both verifier and split draft replay exact for these intermediate sizes.
+    if decode_query_len == 5:
+        request_sizes.update(size for size in (9, 10) if size <= max_graph_reqs)
     request_sizes.add(max_graph_reqs)
     return [decode_query_len * size for size in sorted(request_sizes)]
 

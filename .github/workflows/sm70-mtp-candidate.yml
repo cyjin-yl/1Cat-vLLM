@@ -1,0 +1,53 @@
+name: SM70 MTP candidate
+on:
+  push:
+    branches: [perf/sm70-mtp-concurrency-1212]
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      TORCH_CUDA_ARCH_LIST: '7.0'
+      CMAKE_CUDA_ARCHITECTURES: '70'
+      CUDA_HOME: /usr/local/cuda-12.8
+      MAX_JOBS: '2'
+      NVCC_THREADS: '1'
+      VLLM_TARGET_DEVICE: cuda
+      UV_NO_CACHE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare CUDA 12.8 and PyTorch
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cuda-compiler-12-8 cuda-libraries-dev-12-8 cuda-nvtx-12-8 cuda-cupti-dev-12-8 libnuma-dev
+          echo "$CUDA_HOME/bin" >> "$GITHUB_PATH"
+          python -m pip install uv
+          uv pip install --system --torch-backend=cu128 -r requirements/build/cuda.txt numpy psutil
+          python -c 'import torch; assert torch.version.cuda == "12.8", torch.__version__'
+          df -h .
+      - name: Compile Volta wheel
+        run: |
+          set -euo pipefail
+          nvcc --version
+          python -m compileall -q vllm/models/qwen4_exp vllm/platforms/runtime_defaults.py vllm/model_executor/kernels/linear/qpn
+          python -m build --wheel --no-isolation
+          python -m zipfile -t dist/*.whl
+          unzip -Z1 dist/*.whl | grep -E 'vllm/(_C\.|_sm70_).*\.so$'
+          sha256sum dist/*.whl > dist/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sm70-cu128-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

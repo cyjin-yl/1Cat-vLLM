@@ -2828,6 +2828,11 @@ __global__ __launch_bounds__(
   static_assert(KUnroll == 0 || KUnroll == 1 || KUnroll == 2 || KUnroll == 4,
                 "M32 two-phase QPN8 K-unroll must be 0 (auto), 1, 2 or 4");
   if constexpr (FullRows) m = RowTiles * 8;
+  // A second CTA row covers the tail of M=41..64. Keep m as the full
+  // packed stride, including for the gated K16 handoff to the next op.
+  constexpr bool multi_row = BlockScaled && !RowGroupInt8 && !FullRows &&
+                             !FusedBA && RowTiles == 4;
+  const int row_base = multi_row ? blockIdx.y * 32 : 0;
   constexpr int kPhysicalWarps = SplitK / 2;
   constexpr int kRowTiles = RowTiles;
   constexpr int kOutputElements = kRowTiles * 256;
@@ -2972,7 +2977,7 @@ __global__ __launch_bounds__(
       for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
         uint4 input01 = make_uint4(0, 0, 0, 0);
         uint4 input23 = make_uint4(0, 0, 0, 0);
-        const int input_row_idx = row_tile * 8 + row;
+        const int input_row_idx = row_base + row_tile * 8 + row;
         if (input_row_idx < m) {
           const half* input_row =
               PackedInput
@@ -3047,7 +3052,7 @@ __global__ __launch_bounds__(
             reduction_storage[1][kPhysicalWarps][element] = up;
         }
       } else {
-        const int output_row = element >> 5;
+        const int output_row = row_base + (element >> 5);
         const int output_col = element & 31;
         if (output_row < m) {
           if constexpr (Gated) value = (value / (1.0f + __expf(-value))) * up;
@@ -3119,7 +3124,8 @@ void launch_fp8_qpn8_m32_twophase_sm70(const uint8_t* codes,
   }
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-  kernel<<<(n / 32), (32 * kPhysicalWarps * (Gated ? 2 : 1)), 0, stream>>>(
+  const dim3 grid(n / 32, BlockScaled && !RowGroupInt8 && RowTiles == 4 && m > 40 ? 2 : 1);
+  kernel<<<grid, (32 * kPhysicalWarps * (Gated ? 2 : 1)), 0, stream>>>(
       codes, channel_scales, input, output, k16_output, n, k, m,
       vllm::sm70::Sm70FusedBa{});
 }
@@ -5187,34 +5193,14 @@ void fp8_qpn8_dispatch_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
       input.scalar_type() == torch::kFloat16 && input.is_contiguous() &&
       codes.is_contiguous() && group_scales.is_contiguous() &&
       qpn8_m32_native_enabled) {
-    // Share the activation packing used by channel-FP8 M32. For M=9..40 run
-    // natively in a single pass; for M=41..64 run in 32-row native chunks so
-    // block-FP8 never falls back to full FP16 weight reconstruction + cuBLAS.
+    // Pack once for the whole batch, including the second CTA row.
     const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
     const auto stream = at::cuda::getCurrentCUDAStream();
-    if (m <= 40) {
-      torch::Tensor packed_holder;
-      auto* packed_ptr =
-          vllm::sm70::k16_packed_input(input, packed_holder, stream);
-      auto packed_input =
-          torch::from_blob(packed_ptr, {k / 16, m, 16}, input.options());
-      fp8_qpn8_block_native_sm70_out(out, packed_input, codes, group_scales,
-                                     split_k, 1, true, gated_silu);
-    } else {
-      for (int64_t row = 0; row < m; row += 32) {
-        const int64_t rows = std::min<int64_t>(32, m - row);
-        auto in_chunk = input.narrow(0, row, rows);
-        auto out_chunk = out.narrow(0, row, rows);
-        torch::Tensor packed_holder;
-        auto* packed_ptr =
-            vllm::sm70::k16_packed_input(in_chunk, packed_holder, stream);
-        auto packed_input =
-            torch::from_blob(packed_ptr, {k / 16, rows, 16}, input.options());
-        fp8_qpn8_block_native_sm70_out(out_chunk, packed_input, codes,
-                                       group_scales, split_k, 1, true,
-                                       gated_silu);
-      }
-    }
+    torch::Tensor packed_holder;
+    auto* packed_ptr = vllm::sm70::k16_packed_input(input, packed_holder, stream);
+    auto packed_input = torch::from_blob(packed_ptr, {k / 16, m, 16}, input.options());
+    fp8_qpn8_block_native_sm70_out(out, packed_input, codes, group_scales,
+                                   split_k, 1, true, gated_silu);
     return;
   }
   const bool small_split =
@@ -5326,9 +5312,9 @@ void fp8_qpn8_hc_dispatch_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// D2 (SP-43): native block-scale [K/128, N_total/32] consumption for M=9..32
-// on the M32-class two-phase kernel. M=17..32 dispatches RowTiles=4, M=9..16
-// RowTiles=2; anything else is rejected. The caller supplies QPN8-packed codes
+// Native block-scale [K/128, N_total/32] consumption for M=9..64.
+// M=41..64 shares one grid across two groups of up to 32 rows.
+// The caller supplies QPN8-packed codes
 // and block scales (as produced by fp8_qpn8_prepare_sm70) and either a
 // scattered [M, K] or pre-packed [K/16, M, 16] fp16 activation.
 void fp8_qpn8_block_native_sm70_out(torch::Tensor out, torch::Tensor input,
@@ -5365,8 +5351,8 @@ void fp8_qpn8_block_native_sm70_out(torch::Tensor out, torch::Tensor input,
       packed_input ? input.size(0) * input.size(2) : input.size(1);
   const int64_t n = out.size(1);
   const int64_t n_total = gated ? 2 * n : n;
-  TORCH_CHECK(m >= 9 && m <= 40,
-              "fp8_qpn8_block_native_sm70_out: M must be in [9, 40], got ", m);
+  TORCH_CHECK(m >= 9 && m <= 64,
+              "fp8_qpn8_block_native_sm70_out: M must be in [9, 64], got ", m);
   TORCH_CHECK(out.size(0) == m,
               "fp8_qpn8_block_native_sm70_out: output M mismatch");
   TORCH_CHECK(n > 0 && n % 32 == 0,

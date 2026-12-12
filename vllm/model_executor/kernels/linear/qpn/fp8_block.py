@@ -43,11 +43,11 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 
-# Block-scale QPN8 single-tile GEMM bound; M=9..40 uses native two-phase
-# QPN8, and M=41..128 uses 32-row native QPN8 blocks when the optional second
+# Block-scale QPN8 single-launch bound. M=9..64 uses native two-phase
+# QPN8, and M=65..128 uses 32-row native QPN8 blocks when the optional second
 # TurboMind layout is omitted.
 _QPN8_MAX_M = 8
-_QPN8_BATCH_NATIVE_MAX_M = 40
+_QPN8_BATCH_NATIVE_MAX_M = 64
 _QPN8_ROW_BLOCK = 32
 _QPN8_ROW_BLOCKS_MAX = 128
 _turbomind_headroom_cache: dict[tuple[int, int], bool] = {}
@@ -166,7 +166,7 @@ def _qpn8_native_linear_write(
             prefetch_codes,
         )
         return
-    if x.shape[0] <= 64 and k_dim >= 2048 and current_platform.is_device_capability(70):
+    if x.shape[0] <= _QPN8_BATCH_NATIVE_MAX_M and k_dim >= 2048 and current_platform.is_device_capability(70):
         batch_split_k = 16 if (split_k == 8 and k_dim % 256 == 0) else split_k
         if (
             batch_split_k in (12, 16)
@@ -174,30 +174,9 @@ def _qpn8_native_linear_write(
             and n_dim % 128 == 0
             and hasattr(torch.ops._C, "fp8_qpn8_block_native_sm70_out")
         ):
-            if x.shape[0] <= _QPN8_BATCH_NATIVE_MAX_M:
-                torch.ops._C.fp8_qpn8_block_native_sm70_out(
-                    out,
-                    x,
-                    codes,
-                    group_scales,
-                    batch_split_k,
-                    0,
-                    False,
-                    False,
-                )
-                return
-            for row in range(0, x.shape[0], _QPN8_ROW_BLOCK):
-                end = min(row + _QPN8_ROW_BLOCK, x.shape[0])
-                torch.ops._C.fp8_qpn8_block_native_sm70_out(
-                    out[row:end],
-                    x[row:end],
-                    codes,
-                    group_scales,
-                    batch_split_k,
-                    0,
-                    False,
-                    False,
-                )
+            torch.ops._C.fp8_qpn8_block_native_sm70_out(
+                out, x, codes, group_scales, batch_split_k, 0, False, False
+            )
             return
     if fallback_weight is not None:
         call_native(
@@ -659,7 +638,7 @@ class QPN8Fp8BlockScaledMMLinearKernel(TurboMindFp8LinearKernel):
                 if not fits:
                     logger.info_once(
                         "Skipping optional Volta TurboMind block-FP8 prefill "
-                        "copy due to memory headroom (%.2f GiB free); M=9..40 "
+                        "copy due to memory headroom (%.2f GiB free); M=9..64 "
                         "uses native block QPN8 and larger M uses prefill "
                         "scratch.",
                         free_bytes / 1024**3,
